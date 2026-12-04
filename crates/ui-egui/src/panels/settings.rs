@@ -1,4 +1,4 @@
-//! The Settings dialog (app menu ▸ Settings ▸ <category>; Edit ▸ Preferences in the in-window
+//! The Settings dialog (app menu ▸ Settings ▸ `<category>`; Edit ▸ Preferences in the in-window
 //! menu bar; General is Cmd+,). One window titled "Preferences": the category list on the left,
 //! the category's fields on the right, Help / Reset… / Cancel / OK at the bottom. The page layout
 //! comes from the engine's field schema ([`filmcraft_engine::settings::categories`]); edits go to a
@@ -9,7 +9,8 @@
 //! preference key, e.g. `settings.timeline.stillImageDuration`), `settings.<key>.<value>` for the
 //! items of an open dropdown, `settings.<key>.browse` (folder fields), `settings.<key>.hex`
 //! (colour fields), `settings.labels.colors.<label>.name|color`, `settings.mediaCache.clean`,
-//! `settings.help`, `settings.reset`, `settings.cancel`, `settings.ok`.
+//! `settings.page` (the category's page), `settings.help`, `settings.reset`, `settings.cancel`,
+//! `settings.ok`.
 
 use egui::{Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, vec2};
 use filmcraft_engine::settings::{self, DeviceList, Field, Kind, Row};
@@ -50,6 +51,14 @@ pub struct SettingsDraft {
     /// Result of the last Label Color Presets button, or its error.
     #[serde(default)]
     pub preset_message: String,
+    /// Control (synthetic) input changed Settings › AI Integrations in this dialog: an agent or a
+    /// script, not the person. OK then saves everything else and puts those values back.
+    #[serde(default)]
+    pub agents_by_control: bool,
+    /// The last OK's save failed: the session already holds those values, so the next OK writes the
+    /// preferences again even when the draft no longer differs from them.
+    #[serde(default)]
+    pub save_pending: bool,
 }
 
 /// Open the dialog on a category page.
@@ -302,7 +311,7 @@ fn appearance_modes(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft) 
     let mode = choice_text(get(&d.values, key));
     ui.horizontal(|ui| {
         field_label(ui, "Appearance Mode");
-        if let Some(v) = combo(app, ui, key, &mode, &static_opts(settings::APPEARANCE_MODES), 200.0) {
+        if let Some(v) = combo(app, ui, key, "Appearance Mode", &mode, &static_opts(settings::APPEARANCE_MODES), 200.0) {
             put(&mut d.values, key, json!(v));
         }
     });
@@ -321,6 +330,14 @@ fn appearance_modes(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft) 
 /// Patch the open dialog's draft (`ui.set {"settings": {"page": "trim", "values": {key: value}}}`).
 pub fn patch(app: &mut FilmcraftApp, p: &Value) -> Result<(), String> {
     let d = app.ui.settings.as_mut().ok_or("the Settings dialog is not open")?;
+    // Settings › AI Integrations names the folders agents may use: control input doesn't fill it in
+    // for the person's next OK (`person_only_agent_settings` covers clicks and typing). The check reads
+    // the pointer each key writes, so `integrations/readRoot` is refused like `integrations.readRoot`.
+    if let Some(m) = p.get("values").and_then(Value::as_object)
+        && m.keys().any(|k| ptr(k).split('/').nth(1) == Some(AGENTS))
+    {
+        return Err(tl!("Only you can change AI Integrations: control input can't set its values.").to_string());
+    }
     if let Some(page) = p.get("page").and_then(Value::as_str) {
         d.page = settings::category(page).ok_or_else(|| format!("unknown settings category `{page}`"))?.id.into();
     }
@@ -375,7 +392,7 @@ fn button(app: &mut FilmcraftApp, ui: &mut Ui, id: &str, label: &str, primary: b
         .corner_radius(CornerRadius::same(15))
         .fill(if primary { t.accent } else { Color32::TRANSPARENT })
         .stroke(if primary { Stroke::NONE } else { Stroke::new(1.5, t.text_faint) });
-    let r = ui.add(b);
+    let r = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand);
     app.auto.add(id, r.rect, label);
     r.clicked()
 }
@@ -400,12 +417,13 @@ fn group(ui: &mut Ui, t: &Tokens, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(4.0);
 }
 
-/// A right-aligned field label in the fixed label column.
+/// A right-aligned field label in the fixed label column. A label longer than the column (French,
+/// Spanish…) wraps inside it: unwrapped, it ran left out of the page, and the next rows followed.
 fn field_label(ui: &mut Ui, text: &str) {
     let w = LABEL_W.min(ui.available_width() * 0.45);
     ui.allocate_ui_with_layout(vec2(w, 24.0), Layout::right_to_left(Align::Center), |ui| {
         if !text.is_empty() {
-            ui.label(RichText::new(format!("{}:", crate::i18n::t(text))).size(12.5));
+            ui.add(egui::Label::new(RichText::new(format!("{}:", crate::i18n::t(text))).size(12.5)).wrap());
         }
     });
 }
@@ -426,13 +444,17 @@ fn choice_text(v: &Value) -> String {
 }
 
 /// A dropdown of (value, label) options; returns the chosen value.
-fn combo(app: &mut FilmcraftApp, ui: &mut Ui, key: &str, current: &str, opts: &[(String, String)], width: f32) -> Option<String> {
+fn combo(app: &mut FilmcraftApp, ui: &mut Ui, key: &str, label: &str, current: &str, opts: &[(String, String)], width: f32) -> Option<String> {
     let shown = opts.iter().find(|o| o.0 == current).map(|o| o.1.clone()).unwrap_or_else(|| current.to_string());
     let mut chosen = None;
     let mut items: Vec<(String, Rect, String)> = Vec::new();
-    let r = egui::ComboBox::from_id_salt(("settings", key)).selected_text(RichText::new(crate::i18n::t(&shown)).size(12.5)).width(width).height(480.0).show_ui(
-        ui,
-        |ui| {
+    // the current choice is cut to the box's width (the open list shows it whole)
+    let r = crate::legacy_dropdown::Dropdown::from_id_salt(("settings", key))
+        .selected_text(RichText::new(crate::i18n::t(&shown)).size(12.5))
+        .width(width.min(ui.available_width()))
+        .truncate()
+        .height(480.0)
+        .show_ui(ui, |ui| {
             for (v, l) in opts {
                 let r = ui.selectable_label(v == current, crate::i18n::t(l));
                 items.push((format!("settings.{key}.{v}"), r.rect, l.clone()));
@@ -440,9 +462,11 @@ fn combo(app: &mut FilmcraftApp, ui: &mut Ui, key: &str, current: &str, opts: &[
                     chosen = Some(v.clone());
                 }
             }
-        },
-    );
-    app.auto.add(&format!("settings.{key}"), r.response.rect, &shown);
+        });
+    // The accessible name is the field's label, while the automation label stays the selected
+    // value so `ui.elements` reports what the dropdown shows.
+    let response = crate::widgets::accessible_name(r.response, crate::i18n::t(label));
+    app.auto.add(&format!("settings.{key}"), response.rect, &shown);
     for (id, rect, l) in items {
         app.auto.add(&id, rect, &l);
     }
@@ -477,16 +501,25 @@ fn number(app: &mut FilmcraftApp, ui: &mut Ui, key: &str, value: f64, range: (f6
     (r.changed() && x != value).then_some(x)
 }
 
+/// Whether `f`'s control can be used: a switch that only applies while another preference is on is
+/// greyed out when that one is off, and a preference with nothing behind it yet is always greyed out
+/// ([`Field::unavailable`]).
+fn field_enabled(f: &Field, values: &Value) -> bool {
+    !f.unavailable && f.enabled_by.is_none_or(|k| get(values, k).as_bool().unwrap_or(true))
+}
+
 fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Field) {
-    let enabled = f.enabled_by.is_none_or(|k| get(&d.values, k).as_bool().unwrap_or(true));
+    let enabled = field_enabled(f, &d.values);
     let cur = get(&d.values, f.key).clone();
-    ui.add_enabled_ui(enabled, |ui| {
+    let drawn = ui.add_enabled_ui(enabled, |ui| {
         ui.horizontal(|ui| {
             if f.indent {
                 ui.add_space(22.0);
             }
             match f.kind {
                 Kind::Bool => {
+                    // a long label wraps at the page edge
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     let mut b = cur.as_bool().unwrap_or(false);
                     let r = ui.checkbox(&mut b, RichText::new(crate::i18n::t(f.label)).size(12.5));
                     app.auto.add(&format!("settings.{}", f.key), r.rect, f.label);
@@ -515,13 +548,13 @@ fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Fi
                     if let Some(x) = number(app, ui, f.key, cur.as_f64().unwrap_or(1.0), range, decimals, f.label) {
                         put(&mut d.values, f.key, json!(if u == "frames" { x.round() } else { x }));
                     }
-                    if let Some(v) = combo(app, ui, unit_key, &u, &static_opts(settings::DURATION_UNITS), 90.0) {
+                    if let Some(v) = combo(app, ui, unit_key, f.label, &u, &static_opts(settings::DURATION_UNITS), 90.0) {
                         put(&mut d.values, unit_key, json!(v));
                     }
                 }
                 Kind::Choice(opts) => {
                     field_label(ui, f.label);
-                    if let Some(v) = combo(app, ui, f.key, &choice_text(&cur), &static_opts(opts), 300.0) {
+                    if let Some(v) = combo(app, ui, f.key, f.label, &choice_text(&cur), &static_opts(opts), 300.0) {
                         let x = if cur.is_number() { v.parse::<u64>().map(Value::from).unwrap_or(json!(v)) } else { json!(v) };
                         put(&mut d.values, f.key, x);
                     }
@@ -529,7 +562,7 @@ fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Fi
                 Kind::Device(list) => {
                     field_label(ui, f.label);
                     let opts = device_opts(app, d, list);
-                    if let Some(v) = combo(app, ui, f.key, &choice_text(&cur), &opts, 300.0) {
+                    if let Some(v) = combo(app, ui, f.key, f.label, &choice_text(&cur), &opts, 300.0) {
                         put(&mut d.values, f.key, json!(v));
                     }
                 }
@@ -542,7 +575,7 @@ fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Fi
                         let c = settings::parse_hex(&choice_text(get(&d.values, &format!("labels.colors.{}.color", settings::label_id(l))))).unwrap_or(l.rgb());
                         ui.painter().rect_filled(sw, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
                     }
-                    if let Some(v) = combo(app, ui, f.key, &cur_s, &opts, 160.0) {
+                    if let Some(v) = combo(app, ui, f.key, f.label, &cur_s, &opts, 160.0) {
                         put(&mut d.values, f.key, json!(v));
                     }
                 }
@@ -554,13 +587,22 @@ fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Fi
                         Kind::Font => tl!("Font family"),
                         _ => "",
                     };
-                    let r = ui.add(egui::TextEdit::singleline(&mut s).desired_width(if matches!(f.kind, Kind::Path) { 300.0 } else { 220.0 }).hint_text(hint));
+                    let browse = tl!("Browse…");
+                    let width = if matches!(f.kind, Kind::Path) {
+                        // leave room for Browse… on the page, however long its translation
+                        let text = egui::WidgetText::from(browse).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+                        let button = text.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+                        (ui.available_width() - button).clamp(60.0, 300.0)
+                    } else {
+                        ui.available_width().clamp(60.0, 220.0)
+                    };
+                    let r = crate::widgets::accessible_name(ui.add(egui::TextEdit::singleline(&mut s).desired_width(width).hint_text(hint)), f.label);
                     app.auto.add(&format!("settings.{}", f.key), r.rect, f.label);
                     if r.changed() {
                         put(&mut d.values, f.key, json!(s));
                     }
                     if matches!(f.kind, Kind::Path) {
-                        let b = ui.button(tl!("Browse…"));
+                        let b = ui.button(browse);
                         app.auto.add(&format!("settings.{}.browse", f.key), b.rect, "Browse…");
                         if b.clicked() {
                             let key = f.key;
@@ -577,8 +619,11 @@ fn draw_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, f: &Fi
                     color_field(app, ui, d, f.key, f.label);
                 }
             }
-        });
+        })
     });
+    if f.unavailable {
+        drawn.response.on_disabled_hover_text(tl!("This preference is not available yet."));
+    }
 }
 
 /// A colour swatch (opens a picker) and its `#rrggbb` text.
@@ -592,9 +637,12 @@ fn color_field(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, key: 
     }
     // While the field has focus it shows what is typed, even when that is not a colour yet (one
     // character into `#2f6bdf`); each valid colour is kept as it comes. Leaving shows the kept one.
-    let draft_id = egui::Id::new(("settings-hex", key));
+    let draft_id = egui::Id::unique(("settings-hex", key));
     let mut text = ui.data(|m| m.get_temp::<String>(draft_id)).unwrap_or_else(|| choice_text(get(&d.values, key)));
-    let t = ui.add(egui::TextEdit::singleline(&mut text).desired_width(70.0).font(egui::TextStyle::Monospace));
+    let t = crate::widgets::accessible_name(
+        ui.add(egui::TextEdit::singleline(&mut text).desired_width(70.0).font(egui::TextStyle::Monospace)),
+        format!("{label} hex"),
+    );
     app.auto.add(&format!("settings.{key}.hex"), t.rect, label);
     if t.has_focus() {
         ui.data_mut(|m| m.insert_temp(draft_id, text.clone()));
@@ -623,7 +671,7 @@ fn label_presets(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft) {
         ui.horizontal(|ui| {
             let opts: Vec<(String, String)> = presets.iter().map(|p| (p.name.clone(), p.name.clone())).collect();
             let shown = if modified { tlf!("{name} (Modified)", name = labels.preset) } else { labels.preset.clone() };
-            if let Some(name) = combo(app, ui, "labels.preset", &shown, &opts, 150.0) {
+            if let Some(name) = combo(app, ui, "labels.preset", "Label Color Presets", &shown, &opts, 150.0) {
                 pick = presets.iter().find(|p| p.name == name).cloned();
             }
             if preset_button(app, ui, "revert", Icon::Reset, tl!("Revert to the preset's colors and names"), modified) {
@@ -714,7 +762,10 @@ fn custom(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, name: &str
                         let id = settings::label_id(*l);
                         let nk = format!("labels.colors.{id}.name");
                         let mut name = choice_text(get(&d.values, &nk));
-                        let r = ui.add_sized(vec2(136.0, 22.0), egui::TextEdit::singleline(&mut name));
+                        let r = crate::widgets::accessible_name(
+                            ui.add_sized(vec2(136.0, 22.0), egui::TextEdit::singleline(&mut name)),
+                            format!("{} name", l.name()),
+                        );
                         app.auto.add(&format!("settings.{nk}"), r.rect, l.name());
                         if r.changed() {
                             put(&mut d.values, &nk, json!(name));
@@ -761,6 +812,7 @@ fn custom(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, name: &str
                 ),
             );
         }
+        "agents" => agents_page(app, ui, d),
         "appearanceModes" => appearance_modes(app, ui, d),
         "labelPresets" => label_presets(app, ui, d),
         "autoSaveStatus" => {
@@ -783,6 +835,94 @@ fn custom(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, name: &str
         }
         _ => {}
     }
+}
+
+/// Settings ▸ AI Integrations: the shared Agents page (`craft_automation::ui::agents`) over the
+/// `integrations` section of the dialog's values. OK saves them with [`apply_agent_settings`].
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft) {
+    let t = app.tokens;
+    if !app.agents.mcp_flag() {
+        // FilmCraft had no agent consent of its own before the launcher's switch, so without the flag
+        // there is nothing to set here.
+        note(
+            ui,
+            &t,
+            tl!(
+                "AI apps reach the open FilmCraft window once ArtCraft Launcher › Settings › AI agents is available on this computer. Until then they work with FilmCraft without a window."
+            ),
+        );
+        return;
+    }
+    let mut draft = craft_ui::patterns::preferences::SettingsDraft::default();
+    if let Err(e) = draft.replace(&json!({ AGENTS: d.values[AGENTS].clone() })) {
+        note(ui, &t, &e);
+        return;
+    }
+    let status = app.agents.status();
+    let out = craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft, &status).mcp_flag(true).show(ui);
+    if out.changed
+        && let Some(values) = draft.to::<Value>()
+    {
+        d.values[AGENTS] = values[AGENTS].clone();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page(app: &mut FilmcraftApp, ui: &mut Ui, _: &mut SettingsDraft) {
+    let t = app.tokens;
+    note(ui, &t, tl!("AI apps work with the desktop app; the web version has no connection for them."));
+}
+
+/// The settings section of the agent settings (Settings ▸ AI Integrations).
+const AGENTS: &str = "integrations";
+
+/// OK: the draft's changes saved, the agent settings first ([`apply_agent_settings`]). A save that
+/// fails after the session took the values (`Session::set_prefs` sets them, then writes the file) is
+/// tried again by the next OK, which would otherwise find no difference and close.
+fn save(app: &mut FilmcraftApp, d: &mut SettingsDraft) -> Result<(), String> {
+    let mut changes = Map::new();
+    diff("", &app.session.prefs.to_value(), &d.values, &mut changes);
+    person_only_agent_settings(app, d, &mut changes)?;
+    let saved = apply_agent_settings(app, &d.values, &mut changes).and_then(|()| {
+        if !changes.is_empty() {
+            app.session.execute("prefs.set", json!({ "values": changes })).map(drop).map_err(|e| e.to_string())
+        } else if d.save_pending {
+            app.session.set_prefs(app.session.prefs.clone()).map_err(|e| format!("saving preferences: {e}"))
+        } else {
+            Ok(())
+        }
+    });
+    d.save_pending = saved.is_err();
+    saved
+}
+
+/// OK, before the agent settings are saved: Settings › AI Integrations names the folders agents may
+/// use, so only the person changes it. Values control input changed, or an OK control input clicked,
+/// are not saved: they go back to the saved ones, and the dialog stays open and says why.
+fn person_only_agent_settings(app: &FilmcraftApp, d: &mut SettingsDraft, changes: &mut Map<String, Value>) -> Result<(), String> {
+    let touched = changes.keys().any(|key| key == AGENTS || key.starts_with("integrations."));
+    if !touched || !(d.agents_by_control || app.synthetic_pass) {
+        return Ok(());
+    }
+    d.values[AGENTS] = app.session.prefs.to_value()[AGENTS].clone();
+    d.agents_by_control = false;
+    changes.retain(|key, _| key != AGENTS && !key.starts_with("integrations."));
+    Err(tl!("Only you can change AI Integrations: these values were changed by an agent or a script, so they were put back. Set them yourself and click OK.")
+        .to_string())
+}
+
+/// OK: the agent settings go through [`filmcraft_engine::Session::set_agent_settings`], since no
+/// command may change them (an agent could widen its own folders); the rest of `changes` stays for
+/// `prefs.set`.
+fn apply_agent_settings(app: &mut FilmcraftApp, values: &Value, changes: &mut Map<String, Value>) -> Result<(), String> {
+    let before = changes.len();
+    changes.retain(|key, _| key != AGENTS && !key.starts_with("integrations."));
+    if changes.len() == before {
+        return Ok(());
+    }
+    let agents = serde_json::from_value(values[AGENTS].clone()).map_err(|e| e.to_string())?;
+    app.session.set_agent_settings(agents).map_err(|e| format!("saving preferences: {e}"))
 }
 
 fn rows(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, list: &[Row]) {
@@ -829,11 +969,12 @@ fn rows(app: &mut FilmcraftApp, ui: &mut Ui, d: &mut SettingsDraft, list: &[Row]
 /// Draw the dialog; returns whether it stays open.
 pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
     let Some(mut d) = app.ui.settings.take() else { return false };
-    crate::widgets::revert_drag_on_escape(ctx, egui::Id::new("settings-dialog-before-drag"), &mut d);
+    let agents_before = d.values[AGENTS].clone();
+    crate::widgets::revert_drag_on_escape(ctx, egui::Id::unique("settings-dialog-before-drag"), &mut d);
     let t = app.tokens;
     let mut close = false;
     let mut apply = false;
-    let resp = egui::Modal::new(egui::Id::new("settings-modal")).frame(modal_frame(&t)).show(ctx, |ui| {
+    let resp = egui::Modal::new(egui::Id::unique("settings-modal")).frame(modal_frame(&t)).show(ctx, |ui| {
         ui.set_width(W);
         // title bar (Premiere keeps "Preferences" as the window title)
         let (bar, _) = ui.allocate_exact_size(vec2(W, 30.0), Sense::hover());
@@ -848,20 +989,22 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
             ui.painter().rect(list, 2.0, t.field_bg, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
             for (i, c) in settings::categories().iter().enumerate() {
                 let row = Rect::from_min_size(list.min + vec2(1.0, 1.0 + i as f32 * ROW_H), vec2(LIST_W - 2.0, ROW_H));
-                let r = ui.interact(row, egui::Id::new(("settings-cat", c.id)), Sense::click());
+                let r = ui.interact(row, egui::Id::unique(("settings-cat", c.id)), Sense::click());
                 let sel = d.page == c.id;
                 if sel {
                     ui.painter().rect_filled(row, 0.0, t.row_alt);
                 } else if r.hovered() {
                     ui.painter().rect_filled(row, 0.0, t.hover.gamma_multiply(0.6));
                 }
-                ui.painter().text(
-                    row.left_center() + vec2(8.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    crate::i18n::t(c.title),
-                    Tokens::ui(12.5),
-                    if sel { t.text } else { t.text_dim },
-                );
+                // a name too long for the list ends in "…" and shows whole in a tooltip
+                let title = crate::i18n::t(c.title);
+                let color = if sel { t.text } else { t.text_dim };
+                let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), Tokens::ui(12.5), color);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(row.width() - 16.0);
+                let galley = ui.painter().layout_job(job);
+                let elided = galley.elided;
+                ui.painter().galley(row.left_center() + vec2(8.0, -galley.size().y / 2.0), galley, color);
+                let r = if elided { r.on_hover_text(title) } else { r };
                 app.auto.add(&format!("settings.category.{}", c.id), row, c.title);
                 if r.clicked() {
                     d.page = c.id.into();
@@ -874,7 +1017,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
             ui.vertical(|ui| {
                 ui.set_width(W - LIST_W - 60.0);
                 ui.set_height(BODY_H);
-                egui::ScrollArea::vertical().id_salt(("settings-page", cat.id)).auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
+                let page = egui::ScrollArea::vertical().id_salt(("settings-page", cat.id)).auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     rows(app, ui, &mut d, cat.rows);
                     if !d.message.is_empty() {
@@ -882,6 +1025,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                         note(ui, &t, &d.message);
                     }
                 });
+                app.auto.add("settings.page", page.inner_rect, cat.title);
             });
         });
         ui.add_space(14.0);
@@ -909,15 +1053,17 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
         });
         ui.add_space(14.0);
     });
+    // Typed, picked or reset by control input (`ui.click`, `ui.type`, `ui.key`): an agent's change.
+    if app.synthetic_pass && d.values[AGENTS] != agents_before {
+        d.agents_by_control = true;
+    }
     if apply {
-        let mut changes = Map::new();
-        diff("", &app.session.prefs.to_value(), &d.values, &mut changes);
-        match if changes.is_empty() { Ok(Value::Null) } else { app.session.execute("prefs.set", json!({ "values": changes })) } {
-            Ok(_) => {
+        match save(app, &mut d) {
+            Ok(()) => {
                 close = true;
                 app.apply_prefs(ctx);
             }
-            Err(e) => d.message = e.to_string(),
+            Err(e) => d.message = e,
         }
     }
     // (the modal's own close also fires on Escape: not while a drag is being cancelled)
@@ -935,12 +1081,132 @@ mod tests {
     use super::*;
     use crate::theme::ThemeKind;
 
+    /// OK saves Settings ▸ AI Integrations although `prefs.set` refuses the agent settings (an agent
+    /// must not change its own folders); the other changes are left for `prefs.set`.
+    /// Control input (an agent's `ui.click` / `ui.type`) can't change Settings › AI Integrations: the
+    /// dialog puts the values back and says so; the person's own change saves.
+    #[test]
+    fn control_input_does_not_save_the_agent_settings() {
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        open(&mut app, "integrations").unwrap();
+        let mut d = app.ui.settings.take().unwrap();
+        put(&mut d.values, "integrations.readRoot", json!("/wider"));
+        let mut changes = Map::new();
+        diff("", &app.session.prefs.to_value(), &d.values, &mut changes);
+        app.synthetic_pass = true;
+        assert!(person_only_agent_settings(&app, &mut d, &mut changes).is_err());
+        assert!(changes.is_empty());
+        assert_eq!(get(&d.values, "integrations.readRoot"), &json!(""), "put back");
+        assert_eq!(app.session.prefs.integrations.read_root, "");
+
+        // `ui.set` doesn't fill the values in for the person's next OK either.
+        app.ui.settings = Some(d);
+        assert!(patch(&mut app, &json!({"values": {"integrations.readRoot": "/wider"}})).is_err());
+        assert!(patch(&mut app, &json!({"values": {"integrations": {"readRoot": "/wider"}}})).is_err());
+        assert!(patch(&mut app, &json!({"values": {"integrations/readRoot": "/wider"}})).is_err());
+        let mut d = app.ui.settings.take().unwrap();
+        assert_eq!(get(&d.values, "integrations.readRoot"), &json!(""));
+
+        // Typed by control input earlier, OK clicked by the person: still not saved.
+        put(&mut d.values, "integrations.readRoot", json!("/wider"));
+        d.agents_by_control = true;
+        app.synthetic_pass = false;
+        let mut changes = Map::new();
+        diff("", &app.session.prefs.to_value(), &d.values, &mut changes);
+        assert!(person_only_agent_settings(&app, &mut d, &mut changes).is_err());
+
+        // The person's own change goes through.
+        put(&mut d.values, "integrations.readRoot", json!("/mine"));
+        let mut changes = Map::new();
+        diff("", &app.session.prefs.to_value(), &d.values, &mut changes);
+        person_only_agent_settings(&app, &mut d, &mut changes).unwrap();
+        apply_agent_settings(&mut app, &d.values, &mut changes).unwrap();
+        assert_eq!(app.session.prefs.integrations.read_root, "/mine");
+    }
+
+    /// The dialog itself notices control input: Reset… clicked by an agent on AI Integrations, then
+    /// OK clicked by the person, keeps the saved values and the dialog open.
+    #[test]
+    fn reset_by_control_input_is_not_saved_by_the_persons_ok() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        let mut agents = app.session.prefs.integrations.clone();
+        agents.read_root = "/mine".into();
+        app.session.set_agent_settings(agents).unwrap();
+        open(&mut app, "integrations").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = app.with_control(rx);
+        let mut h = Harness::builder().with_size(vec2(1400.0, 1000.0)).build_eframe(move |cc| {
+            crate::framework::install_headless(&cc.egui_ctx);
+            app
+        });
+        h.run_steps(4);
+        // the agent's `ui.click`, through the app's input hook as in the running app
+        let (req, reply) = crate::control::ControlRequest::new("ui.click", json!({"id": "settings.reset"}));
+        tx.send(req).unwrap();
+        for _ in 0..20 {
+            let ctx = h.ctx.clone();
+            let mut raw = std::mem::take(h.input_mut());
+            eframe::App::raw_input_hook(h.state_mut(), &ctx, &mut raw);
+            *h.input_mut() = raw;
+            h.step();
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], json!(true));
+        assert_ne!(*get(&h.state().ui.settings.as_ref().unwrap().values, "integrations.readRoot"), json!("/mine"), "reset in the draft");
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.prefs.integrations.read_root, "/mine");
+        let d = h.state().ui.settings.as_ref().expect("the dialog stays open");
+        assert_eq!(*get(&d.values, "integrations.readRoot"), json!("/mine"), "put back");
+        assert!(!d.message.is_empty());
+    }
+
+    /// A save that failed after the session took the values is tried again by the next OK, instead
+    /// of the dialog closing with the change missing from the preferences file.
+    #[test]
+    fn ok_after_a_failed_save_writes_the_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preferences.json");
+        // The file's place is taken by a folder: the first save fails.
+        std::fs::create_dir(&file).unwrap();
+        let mut session = filmcraft_engine::Session::default();
+        session.prefs_path = Some(file.clone());
+        let mut app = FilmcraftApp::new(session);
+        open(&mut app, "autoSave").unwrap();
+        let mut d = app.ui.settings.take().unwrap();
+        put(&mut d.values, "autoSave.maxVersions", json!(7));
+        assert!(save(&mut app, &mut d).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        save(&mut app, &mut d).unwrap();
+        assert_eq!(filmcraft_engine::autosave::Preferences::load(&file).auto_save.max_versions, 7);
+    }
+
+    #[test]
+    fn ok_saves_the_agent_settings_past_prefs_set() {
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        open(&mut app, "integrations").unwrap();
+        let mut d = app.ui.settings.take().unwrap();
+        put(&mut d.values, "integrations.readRoot", json!("/agents/in"));
+        put(&mut d.values, "integrations.whenAppClosed", json!("headless"));
+        put(&mut d.values, "autoSave.maxVersions", json!(7));
+        let mut changes = Map::new();
+        diff("", &app.session.prefs.to_value(), &d.values, &mut changes);
+        assert!(app.session.execute("prefs.set", json!({ "values": changes.clone() })).is_err(), "the command refuses them");
+        apply_agent_settings(&mut app, &d.values, &mut changes).unwrap();
+        assert_eq!(app.session.prefs.integrations.read_root, "/agents/in");
+        assert_eq!(app.session.prefs.integrations.when_app_closed.name(), "headless");
+        assert_eq!(changes.keys().collect::<Vec<_>>(), ["autoSave.maxVersions"]);
+    }
+
     #[test]
     fn favorite_theme_star_and_shortcut_select_explicit_family() {
         use egui_kittest::{Harness, kittest::Queryable};
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
         open(&mut app, "appearance").unwrap();
-        let mut h = Harness::builder().with_size(vec2(1400.0, 1000.0)).build_eframe(move |_| app);
+        let mut h = Harness::builder().with_size(vec2(1400.0, 1000.0)).build_eframe(move |cc| {
+            crate::framework::install_headless(&cc.egui_ctx);
+            app
+        });
         h.run_steps(4);
         h.get_by_label("Add to favorites: Dark").click();
         h.run_steps(3);
@@ -1050,6 +1316,27 @@ mod tests {
         system.store(2, Ordering::Relaxed);
         app.apply_prefs(&ctx);
         assert_eq!(app.tokens.kind, ThemeKind::Dark);
+    }
+
+    /// A preference with nothing behind it yet is greyed out, and so is a switch whose parent
+    /// switch is off; neither claims to be usable.
+    #[test]
+    fn unavailable_settings_are_drawn_greyed_out() {
+        let mut values = json!({"playback": {"enableTransmit": true}, "mediaCache": {"autoClean": false}});
+        let transmit = settings::field("playback.enableTransmit").expect("playback.enableTransmit");
+        assert!(!field_enabled(&transmit, &values), "External Video Output has nothing behind it");
+        // The stored value is untouched: it round-trips, it just is not offered.
+        values["playback"]["enableTransmit"] = json!(true);
+        assert!(!field_enabled(&transmit, &values));
+        let plain = settings::field("timeline.stillImageDuration").expect("timeline.stillImageDuration");
+        assert!(field_enabled(&plain, &values), "an ordinary preference stays usable");
+        // A switch that only applies while another one is on follows that one, and keeps the
+        // dialog's own hint rather than the "not available yet" one.
+        let dependent = settings::field("autoSave.intervalMinutes").expect("autoSave.intervalMinutes");
+        assert_eq!(dependent.enabled_by, Some("autoSave.enabled"));
+        assert!(!field_enabled(&dependent, &json!({"autoSave": {"enabled": false}})));
+        assert!(field_enabled(&dependent, &json!({"autoSave": {"enabled": true}})));
+        assert!(!dependent.unavailable);
     }
 
     #[test]
