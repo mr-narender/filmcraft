@@ -1058,7 +1058,7 @@ fn apply_events(
                 actions.push(("project.delete".into(), json!({"items": ids_of(&keys)})));
             }
             BinEvent::Scrub { key: ProjectKey::Item(id), fraction, .. } => {
-                if let Some(time) = app.session.project.item(ItemId(id)).and_then(|it| crate::panels::project_views::hover_time(it, fraction)) {
+                if let Some(time) = crate::panels::project_views::hover_time(&app.session.project, ItemId(id), fraction) {
                     app.ui.project_panel.hover = Some(Hover { item: id, time: time.0, frame: ctx.cumulative_frame_nr() });
                 }
             }
@@ -1560,7 +1560,9 @@ mod tests {
                     markers: vec![],
                     offline: false,
                     proxy: None,
+                    proxy_made_from: None,
                     identity: None,
+                    last_read: None,
                 };
                 project.add_item(name, filmcraft_project::Label::Iris, filmcraft_project::ItemKind::Media(Box::new(clip)), None)
             })
