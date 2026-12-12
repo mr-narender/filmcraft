@@ -279,8 +279,14 @@ Every write of a project file, auto-save, recovery snapshot or preferences file 
 3. rename it over the target (an atomic replace on every supported OS);
 4. `fsync` the directory so the rename itself is durable.
 
-A crash, `kill -9` or power cut at any point leaves either the complete old file or the complete new
-one. If a step fails, the temp file is removed and the old file is untouched.
+When both file and directory sync complete successfully on a filesystem that supports durable sync,
+a crash, `kill -9` or power cut after the save leaves either the complete old file or the complete
+new one. Some writable network filesystems, including some macOS SMB shares, support atomic
+replacement but explicitly do not support durable file sync. FilmCraft still performs the atomic
+rename there so an ordinary save is not refused, but the filesystem cannot guarantee which bytes
+survive a sudden power loss. Failures before the rename remove the temp file and leave the old file
+untouched. A directory-sync failure after the rename is treated as best-effort: the new file remains
+published, and the old file is no longer present at the target path.
 
 An auto-save is always a new file, so it is renamed to its name only if nothing has that name yet.
 exFAT on macOS can't do that in one step: there FilmCraft first claims the name with an empty file,
@@ -628,6 +634,11 @@ The presets use our own encoders:
 Proxies go to `<media folder>/Proxies/<name>_Proxy.<ext>`, or to the chosen folder. Job progress is
 in `jobs.list`. `Session::poll_persistence`, which the app calls every frame, attaches finished
 proxies.
+
+A proxy can be traced to its source without the project. When the source has a start timecode,
+the proxy has a timecode track that starts at the same timecode (drop-frame when the source's
+is), with the clip's Tape Name as its reel. Mono, stereo and 5.1 sources keep their channels; other channel counts become stereo. Ingest
+transcodes and Project Manager transcodes do the same.
 
 With proxies enabled, monitors, thumbnails and playback read the proxy. The proxy source reports
 the original's size. The compositor derives its pixel scale from the frame it gets, so Motion and
