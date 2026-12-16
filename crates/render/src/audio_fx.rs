@@ -192,14 +192,22 @@ pub(crate) fn mapping(id: &str) -> Option<Mapping> {
         "convolution_reverb" => Mapping {
             dsp: "convolution_reverb",
             preroll: |e, t| {
-                let rt = [0.45, 0.8, 1.9, 3.2, 1.6, 0.3, 0.2][(e.f64_at("impulse", t) as usize).min(6)];
-                (rt * 1.1 * e.f64_at("room_size", t) / 100.0 + e.f64_at("predelay", t) / 1000.0).clamp(0.12, 4.0)
+                let preset = e.f64_at("impulse", t) as usize;
+                let size = e.f64_at("room_size", t);
+                let tail = if e.uses_convolution_room_decay() {
+                    filmcraft_audio_dsp::effects::convolution_room_preroll(preset, size as f32)
+                } else {
+                    let rt = [0.45, 0.8, 1.9, 3.2, 1.6, 0.3, 0.2][preset.min(6)];
+                    rt * 1.1 * size / 100.0
+                };
+                (tail + e.f64_at("predelay", t) / 1000.0).clamp(0.12, 4.0)
             },
             apply: |d, e, t| {
                 direct(d, e, t);
                 // a new instance convolves each channel with its own impulse channel (#6503); one saved before keeps the mono sum
                 let stereo = matches!(e.param(filmcraft_project::effect::REFERENCE_STEREO).map(|p| &p.value), Some(filmcraft_project::ParamValue::Bool(true)));
                 set_if_changed(d, "stereo_in", if stereo { 1.0 } else { 0.0 });
+                set_if_changed(d, filmcraft_project::effect::CONVOLUTION_ROOM_DECAY, if e.uses_convolution_room_decay() { 1.0 } else { 0.0 });
             },
         },
         "fft_filter" => Mapping {
@@ -362,6 +370,9 @@ fn structure_hash(item: &TrackItem) -> u64 {
     for (e, m) in active(item) {
         e.effect.hash(&mut h);
         m.dsp.hash(&mut h);
+        if e.effect == "convolution_reverb" {
+            e.uses_convolution_room_decay().hash(&mut h);
+        }
         if e.effect == "fft_filter" {
             e.uses_linear_fft_hz().hash(&mut h);
         }
@@ -500,6 +511,43 @@ mod tests {
         let (mut pl, mut pr) = (left.clone(), vec![0.0f32; left.len()]);
         plain.process(&mut [&mut pl, &mut pr]);
         assert!(pl.iter().zip(&sl).chain(pr.iter().zip(&sr)).all(|(a, b)| a.to_bits() == b.to_bits()), "a saved instance changed");
+    }
+
+    /// #6466: Room Size changes the late energy while preserving the early reflections.
+    /// A saved effect keeps the earlier behavior of resampling the whole impulse.
+    #[test]
+    fn convolution_room_size_keeps_early_reflection_times() {
+        use filmcraft_project::{ParamValue, effect::CONVOLUTION_ROOM_DECAY};
+
+        let definition = filmcraft_project::find_effect("convolution_reverb").unwrap();
+        let mut effect = definition.instance();
+        effect.param_mut("impulse").unwrap().value = ParamValue::Choice(2);
+        effect.param_mut("mix").unwrap().value = ParamValue::Float(100.0);
+        let wet = |effect: &EffectInstance| {
+            let mut dsp = configured(effect, Tick::ZERO, 48_000).unwrap();
+            dsp.reset();
+            let latency = dsp.latency();
+            let mut signal = vec![0.0; 48_000];
+            signal[0] = 1.0;
+            dsp.process(&mut [&mut signal]);
+            drop(signal.drain(..latency));
+            signal
+        };
+        let full = wet(&effect);
+        effect.param_mut("room_size").unwrap().value = ParamValue::Float(25.0);
+        let small = wet(&effect);
+        effect.params.remove(CONVOLUTION_ROOM_DECAY);
+        let saved = wet(&effect);
+
+        let energy = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+        let difference_of_early_shapes = |left: &[f32], right: &[f32]| {
+            let (left, right) = (&left[..2400], &right[..2400]);
+            let scale = (energy(left) / energy(right)).sqrt();
+            left.iter().zip(right).map(|(&l, &r)| (f64::from(l) - f64::from(r) * scale).powi(2)).sum::<f64>() / energy(left)
+        };
+        assert!(difference_of_early_shapes(&full, &small) < 1e-5, "early reflections kept their timings");
+        assert!(energy(&small[14_400..]) < 0.6 * energy(&full[14_400..]), "a smaller room loses late energy");
+        assert!(difference_of_early_shapes(&full, &saved) > 0.05, "an older instance still resamples the impulse");
     }
 
     /// #6500: the midpoint in Hz has the mean dB gain on a new linear curve.
@@ -643,6 +691,36 @@ mod tests {
         }
         assert!(resp("hp_on", Bool(true), Some(("hp_freq", Float(10000.0)))) < -20.0);
         assert!(resp("lp_on", Bool(true), Some(("lp_freq", Float(100.0)))) < -20.0);
+    }
+
+    /// Level change (dB) of a steady tone at `hz` through `e`, measured on the second half second.
+    fn tone_db(e: &EffectInstance, hz: f64) -> f64 {
+        let mut fx = configured(e, Tick::ZERO, 48000).unwrap();
+        let n = 48000;
+        let x: Vec<f32> = (0..n).map(|i| (0.25 * (std::f64::consts::TAU * hz * i as f64 / 48000.0).sin()) as f32).collect();
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx.process(&mut [&mut l, &mut r]);
+        let rms = |v: &[f32]| (v.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+        20.0 * (rms(&l[n / 2..]) / rms(&x[n / 2..])).log10()
+    }
+
+    /// #6500: a new Notch Filter starts with its notches on and cuts 60 Hz hum; an instance saved
+    /// before, without the on-fields, keeps passing it.
+    #[test]
+    fn new_notch_filter_cuts_hum_and_a_saved_one_does_not() {
+        let new = filmcraft_project::find_effect("notch").unwrap().instance();
+        let cut = tone_db(&new, 60.0);
+        assert!(cut < -10.0, "60 Hz through a new Notch Filter: {cut} dB");
+        let mut saved = new.clone();
+        saved.params.retain(|k, _| !k.ends_with("_on"));
+        let kept = tone_db(&saved, 60.0);
+        assert!(kept > cut + 10.0 && kept.abs() < 1.0, "60 Hz through a saved Notch Filter: {kept} dB");
+        // a saved preset that turns notch 2 on but omits where it sits keeps the old 120 Hz notch, not the new 180 Hz one
+        let mut sparse = saved.clone();
+        sparse.params.retain(|k, _| !k.starts_with('n'));
+        sparse.params.insert("n2_on".into(), filmcraft_project::Param::new(filmcraft_project::ParamValue::Bool(true)));
+        let (at120, at180) = (tone_db(&sparse, 120.0), tone_db(&sparse, 180.0));
+        assert!(at120 < at180 - 10.0, "sparse preset notch 2: {at120} dB at 120 Hz, {at180} dB at 180 Hz");
     }
 
     /// #6467: a GuitarSuite or Loudness Meter saved before the defaults moved, without those fields,
